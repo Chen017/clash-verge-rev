@@ -40,7 +40,7 @@ jobs:
       contents: read
       copilot-requests: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -57,7 +57,43 @@ jobs:
             echo "Conflict no longer reproduces; no AI repair is necessary."
             exit 1
           fi
-      - uses: actions/setup-node@v7
+          python3 - <<'PY'
+          import json
+          import subprocess
+          from pathlib import Path
+
+          context_path = Path('conflict-context.txt')
+          text = context_path.read_text(encoding='utf-8', errors='replace')
+          source = Path('.personal/work/source')
+          if not source.is_dir():
+              raise SystemExit('Preparation failed before upstream worktree creation; aborting AI repair.')
+
+          def git_out(*args):
+              return subprocess.check_output(['git', '-C', str(source), *args], text=True, errors='replace')
+
+          notes = []
+          if not git_out('status', '--porcelain').strip():
+              res = subprocess.run(
+                  ['git', '-C', str(source), 'apply', '--reject', str(Path('.personal/app.patch').resolve())],
+                  capture_output=True, text=True, errors='replace',
+              )
+              if res.stdout or res.stderr:
+                  notes.append('--- app.patch --reject fallback ---\n' + res.stdout + res.stderr)
+
+          unmerged = [p for p in git_out('diff', '--name-only', '--diff-filter=U', '-z').split('\0') if p]
+          rej = [p.relative_to(source).as_posix() for p in sorted(source.rglob('*.rej'))]
+          if not git_out('status', '--porcelain').strip() and not rej:
+              raise SystemExit('Preparation failed without producing any worktree conflict state; aborting AI repair.')
+
+          for rel in rej:
+              notes.append(f'--- REJECT .personal/work/source/{rel} ---\n' + (source / rel).read_text(encoding='utf-8', errors='replace'))
+
+          targets = {'unmerged': unmerged, 'rej': rej}
+          Path('.ai-repair-targets.json').write_text(json.dumps(targets, indent=2) + '\n', encoding='utf-8')
+          notes.append('--- AI repair targets ---\n' + json.dumps(targets, indent=2))
+          context_path.write_text(text.rstrip() + '\n\n' + '\n\n'.join(notes) + '\n', encoding='utf-8')
+          PY
+      - uses: actions/setup-node@v7.1.0
         with:
           node-version: '24'
       - name: Install Copilot CLI
@@ -67,34 +103,87 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          cat > .ai-repair-prompt.txt <<'PROMPT'
-          A stable upstream release broke the maintained patch in this repository.
-          Read conflict-context.txt, .personal/work/source, the relevant upstream code, and the original maintained patches.
-          Preserve all custom behavior and upstream improvements; resolve the conflict without dropping features.
-          You are allowed to MODIFY ONLY these tracked patch files: .personal/app.patch.
-          Do not modify scripts, workflows, source worktrees, test files, or any other tracked files.
-          Do not run commands, commit, push, create PRs, delete files, or request a second AI repair attempt.
-          Produce the smallest patch-file changes that apply cleanly to the latest stable upstream source.
-          CI will independently clean the preparation tree, reapply the patches and run tests.
-          If the intent cannot be preserved reliably, leave the patch unchanged so CI fails safely.
-          PROMPT
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          targets = json.loads(Path('.ai-repair-targets.json').read_text(encoding='utf-8'))
+          lines = [
+              'A stable upstream release broke the maintained patch in this repository.',
+              'Read conflict-context.txt, .personal/README.md, .personal/app.patch, and the relevant upstream code.',
+              'Preserve all custom behavior and upstream improvements; resolve the conflict without dropping features.',
+              'Do NOT edit .personal/app.patch or any tracked file in the repository root.',
+              'Instead, edit ONLY the conflicted/related source files directly inside the prepared upstream worktree: .personal/work/source.',
+              f"Conflicted/rejected files: {targets['unmerged'] + targets['rej']}",
+              'Remove all git conflict markers (<<<<<<<, =======, >>>>>>>, |||||||) from every edited file and resolve every rejected hunk.',
+              'Do NOT modify .github/ or .personal/ inside .personal/work/source.',
+              'Do NOT run commands, commit, push, create PRs, delete source files, or request a second AI repair attempt.',
+              'CI will regenerate .personal/app.patch from your worktree edits via git diff, clean the worktree, reapply the patch, and run tests.',
+              'If the intent cannot be preserved reliably, leave the conflicted files unchanged so CI fails safely.',
+          ]
+          Path('.ai-repair-prompt.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+          PY
           copilot -p "$(cat .ai-repair-prompt.txt)" --allow-tool=read --allow-tool=write --deny-tool=shell --no-ask-user
-      - name: Verify file scope, reapply patches on clean upstream and run tests
+      - name: Regenerate patch, verify scope, reapply on clean upstream and run tests
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
+          import json
           import subprocess
-          changed = subprocess.check_output(['git', 'diff', '--name-only', '-z']).decode().split('\0')
-          changed = [path for path in changed if path]
-          if not changed or any(not (path == '.personal/app.patch') for path in changed):
-              raise SystemExit(f'Unsafe or empty AI change set: {changed!r}')
+          from pathlib import Path
+
+          if subprocess.check_output(['git', 'diff', '--name-only', '-z']).decode().strip('\0'):
+              raise SystemExit('AI unexpectedly modified tracked files in the repository root')
           if subprocess.check_output(['git', 'diff', '--cached', '--name-only']).strip():
-              raise SystemExit('Unexpected staged changes from AI')
+              raise SystemExit('Unexpected staged changes in the repository root')
+
+          targets = json.loads(Path('.ai-repair-targets.json').read_text(encoding='utf-8'))
+          source = Path('.personal/work/source')
+          for ext in ('*.rej', '*.orig'):
+              for artifact in source.rglob(ext):
+                  artifact.unlink()
+
+          subprocess.run(['git', '-C', str(source), 'add', '-A'], check=True)
+          staged = [
+              p for p in subprocess.check_output(['git', '-C', str(source), 'diff', '--cached', '--name-only', '-z']).decode().split('\0') if p
+          ]
+          if not staged:
+              raise SystemExit('No changes produced in .personal/work/source')
+
+          bad = [p for p in staged if any(p == pref or p.startswith(pref + '/') for pref in ('.github', '.personal'))]
+          if bad:
+              raise SystemExit(f'Forbidden paths modified inside .personal/work/source: {bad!r}')
+
+          unmerged_set = set(targets['unmerged'])
+          for rel in staged:
+              fp = source / rel
+              if not fp.is_file():
+                  continue
+              raw = fp.read_bytes()
+              if b'\x00' in raw:
+                  continue
+              for lineno, line in enumerate(raw.decode('utf-8', errors='replace').splitlines(), 1):
+                  stripped = line.rstrip('\r')
+                  if stripped.startswith(('<<<<<<<', '>>>>>>>', '|||||||')) or (rel in unmerged_set and stripped == '======='):
+                      raise SystemExit(f'Leftover conflict marker in .personal/work/source/{rel}:{lineno}')
+
+          patch_bytes = subprocess.check_output(['git', '-C', str(source), 'diff', '--cached', '--full-index', '--binary'])
+          if not patch_bytes.strip():
+              raise SystemExit('Generated .personal/app.patch is empty')
+          Path('.personal/app.patch').write_bytes(patch_bytes)
+
+          changed = [p for p in subprocess.check_output(['git', 'diff', '--name-only', '-z']).decode().split('\0') if p]
+          if changed != ['.personal/app.patch']:
+              raise SystemExit(f'Unsafe or empty patch regeneration set: {changed!r}')
+          if subprocess.check_output(['git', 'diff', '--cached', '--name-only']).strip():
+              raise SystemExit('Unexpected staged changes in the repository root')
           subprocess.run(['git', 'diff', '--check'], check=True)
-          print('Allowed maintenance patch changes:', changed)
+          print('Regenerated maintenance patch:', changed)
           PY
+          git diff --binary > repair.patch
+          test -s repair.patch
           git worktree remove --force --force ".personal/work/source" || true
           rm -rf ".personal/work"
           git worktree prune
@@ -104,9 +193,7 @@ jobs:
             python3 -m unittest discover -s .personal -p 'test_*.py' -v
             node --check .personal/core.mjs
           ) 2>&1 | tee validation.log
-          git diff --binary > repair.patch
-          test -s repair.patch
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
           name: one-shot-ai-repair
@@ -125,11 +212,11 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: one-shot-ai-repair
           path: .ai-candidate
@@ -159,4 +246,4 @@ jobs:
           git push origin "HEAD:refs/heads/$REPAIR_BRANCH"
           gh pr create --base "$GITHUB_REF_NAME" --head "$REPAIR_BRANCH" \
             --title "fix: AI-rebase upstream patches (review required)" \
-            --body "One Copilot CLI repair attempt was made after an upstream patch conflict. Only maintained patch files were changed. Fresh upstream patch application and focused checks passed in the repair job. **Review manually before merging.** No automatic merge or release occurs from this job. The original failed run and the 14-day diagnostic artifact remain available."
+            --body "One Copilot CLI repair attempt resolved the conflict directly in the prepared upstream worktree, and CI regenerated .personal/app.patch via git diff. Only maintained patch files were changed. Fresh upstream patch application and focused checks passed in the repair job. **Review manually before merging.** No automatic merge or release occurs from this job. The original failed run and the 14-day diagnostic artifact remain available."
